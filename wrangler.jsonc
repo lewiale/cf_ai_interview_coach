@@ -1,0 +1,35 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cf-ai-interview-coach",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-02-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Serve static assets (the chat UI)
+  "assets": {
+    "directory": "./public"
+  },
+
+  // Workers AI binding for Llama 3.3
+  "ai": {
+    "binding": "AI"
+  },
+
+  // Durable Objects — the Agent runs on top of these
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "INTERVIEW_AGENT",
+        "class_name": "InterviewAgent"
+      }
+    ]
+  },
+
+  // Required migration to enable SQLite-backed Durable Objects
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["InterviewAgent"]
+    }
+  ]
+}

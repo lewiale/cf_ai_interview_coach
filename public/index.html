@@ -357,7 +357,7 @@
   // ── WebSocket setup ────────────────────────────────────────────────────────
   function connect(role) {
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const url = `${proto}://${location.host}/agent?session=${sessionId}`;
+    const url = `${proto}://${location.host}/agents/interview-agent/${sessionId}`;
     ws = new WebSocket(url);
 
     ws.onopen = () => {

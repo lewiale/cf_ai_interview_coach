@@ -12,23 +12,53 @@ const MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-type AIMessage = { role: "system" | "user"; content: string };
-
-/**
- * Run an AI call with a single retry on transient failure.
- * Accepts a messages array so callers can separate system instructions
- * from user-supplied data — the primary prompt injection defense.
- */
+/** Run an AI call with a single retry on transient failure. */
 async function runAIWithRetry(
   ai: Ai,
-  messages: AIMessage[],
+  prompt: string,
   retries = AI_RETRY_ATTEMPTS,
 ): Promise<string> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
-      const result = (await ai.run(MODEL, { messages })) as { response: string };
-      return result.response;
+      const result = await ai.run(MODEL, {
+        messages: [{ role: "user", content: prompt }],
+        stream: false,
+        max_tokens: 2048, // prevent truncation on longer responses
+      });
+
+      console.log("[AI] Raw response type:", typeof result, JSON.stringify(result).slice(0, 300));
+
+      // Workers AI returns different shapes:
+      // - { response: string }           ← most common
+      // - { response: [...] }            ← sometimes returns parsed JSON directly
+      // - { response: {...} }            ← same, but object
+      // - string                         ← rare
+      let text: string;
+      if (typeof result === "string") {
+        text = result;
+      } else if (result && typeof result === "object") {
+        const obj = result as Record<string, unknown>;
+        const resp = obj.response ?? obj.result;
+
+        if (typeof resp === "string") {
+          // Normal case: response is a string
+          text = resp;
+        } else if (resp !== null && resp !== undefined) {
+          // Response is already parsed (array or object) — stringify just that part
+          text = JSON.stringify(resp);
+        } else {
+          text = JSON.stringify(result);
+        }
+      } else {
+        throw new Error(`Unexpected AI response: ${typeof result}`);
+      }
+
+      if (!text || text.length === 0) {
+        throw new Error("AI returned empty response");
+      }
+
+      return text;
     } catch (err) {
       lastError = err;
       if (attempt < retries) {
@@ -39,9 +69,21 @@ async function runAIWithRetry(
   throw lastError;
 }
 
-/** Strip markdown fences that the LLM sometimes wraps around JSON. */
-function stripFences(text: string): string {
-  return text.replace(/```(?:json)?\s*|```/g, "").trim();
+/** Extract JSON from LLM output that may contain markdown fences, preamble, or trailing text. */
+function extractJSON(text: string): string {
+  // 1. Strip markdown fences
+  let cleaned = text.replace(/```(?:json)?\s*|```/g, "").trim();
+
+  // 2. Try to find a JSON array [...] or object {...} within the text
+  //    This handles cases where the LLM adds "Here are the questions:" before the JSON
+  const arrayMatch = cleaned.match(/\[[\s\S]*\]/);
+  if (arrayMatch) return arrayMatch[0];
+
+  const objectMatch = cleaned.match(/\{[\s\S]*\}/);
+  if (objectMatch) return objectMatch[0];
+
+  // 3. Fallback — return cleaned text and let JSON.parse decide
+  return cleaned;
 }
 
 /** Escape HTML to prevent XSS from LLM outputs rendered in innerHTML. */
@@ -56,6 +98,7 @@ function escapeHtml(text: string): string {
 // ── Agent ────────────────────────────────────────────────────────────────────
 
 export class InterviewAgent extends Agent<Env, InterviewState> {
+  /** Fresh state — spread on every reset to avoid shared-reference mutations. */
   initialState: InterviewState = {
     role: "",
     phase: "idle",
@@ -63,7 +106,6 @@ export class InterviewAgent extends Agent<Env, InterviewState> {
     totalQuestions: TOTAL_QUESTIONS,
     questions: [],
     pairs: [],
-    answers: [],
     currentQuestion: "",
   };
 
@@ -117,6 +159,7 @@ export class InterviewAgent extends Agent<Env, InterviewState> {
   // ─── Start a new interview ───────────────────────────────────────────────
 
   private async startInterview(connection: any, rawRole: string) {
+    // Validate role length
     const role = rawRole.trim().slice(0, MAX_ROLE_LENGTH);
     if (role.length === 0) {
       this.send(connection, { type: "error", text: "Role cannot be empty." });
@@ -139,28 +182,22 @@ export class InterviewAgent extends Agent<Env, InterviewState> {
       text: `🎙️ Starting your **${escapeHtml(role)}** interview. Generating questions...`,
     });
 
-    // ── FIX #3: Prompt injection defense ───────────────────────────────────
-    // System role carries instructions; user role carries the data.
-    // LLMs are trained to privilege system messages over user messages.
-    const systemPrompt = `You are a senior technical interviewer at Cloudflare.
-Your task is to generate exactly ${TOTAL_QUESTIONS} interview questions.
-Mix behavioral and technical questions. Cloudflare's stack includes Go, TypeScript/JavaScript, Rust, C/C++, Python.
+    const prompt = `You are a senior technical interviewer at Cloudflare hiring for a "${role}" position.
+Generate exactly ${TOTAL_QUESTIONS} interview questions. Mix behavioral and technical questions relevant to the role.
+Cloudflare's stack includes Go, TypeScript/JavaScript, Rust, C/C++, Python. Weight towards these.
 Return ONLY a JSON array of strings, no extra text. Example: ["Q1?","Q2?","Q3?","Q4?","Q5?"]`;
-
-    const userContent = `Generate questions for the following role:
-<role>${role}</role>`;
 
     let questions: string[] = [];
     try {
-      const raw = await runAIWithRetry(this.env.AI, [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userContent },
-      ]);
-      const cleaned = stripFences(raw);
+      const raw = await runAIWithRetry(this.env.AI, prompt);
+      console.log("[Interview] Raw question response:", raw.slice(0, 300));
+      const cleaned = extractJSON(raw);
+      console.log("[Interview] Extracted JSON:", cleaned.slice(0, 300));
       questions = JSON.parse(cleaned);
       if (!Array.isArray(questions) || questions.length < TOTAL_QUESTIONS) {
         throw new Error(`Expected ${TOTAL_QUESTIONS} questions, got ${questions.length}`);
       }
+      // Trim to exact count in case the model returns extras
       questions = questions.slice(0, TOTAL_QUESTIONS);
     } catch (err) {
       console.error("[Interview] Question generation failed, using fallbacks:", err);
@@ -173,7 +210,6 @@ Return ONLY a JSON array of strings, no extra text. Example: ["Q1?","Q2?","Q3?",
       ];
     }
 
-    // ── FIX #1: No stale state — write a complete fresh state object ──────
     this.setState({
       role,
       phase: "questioning",
@@ -181,28 +217,24 @@ Return ONLY a JSON array of strings, no extra text. Example: ["Q1?","Q2?","Q3?",
       totalQuestions: TOTAL_QUESTIONS,
       questions,
       pairs: [],
-      answers: [],
       currentQuestion: questions[0],
     });
 
-    // ── FIX #5: Escape LLM-generated question text before sending ─────────
     this.send(connection, {
       type: "question",
-      text: `**Question 1 of ${TOTAL_QUESTIONS}:** ${escapeHtml(questions[0])}`,
+      text: `**Question 1 of ${TOTAL_QUESTIONS}:** ${questions[0]}`,
       questionIndex: 1,
       total: TOTAL_QUESTIONS,
     });
   }
 
   // ─── Handle a user's answer ──────────────────────────────────────────────
-  //
-  // V3 CHANGE: No AI call here. We store the answer locally and immediately
-  // send the next question. This drops per-answer LLM calls from 5 to 0.
-  // All scoring happens in batchEvaluate() after the final answer.
 
   private async handleAnswer(connection: any, rawAnswer: string) {
-    // ── FIX #1: Read state fresh each time, never stash in a variable ─────
-    if (this.state.phase !== "questioning") {
+    const s = this.state;
+
+    // Guard: must be in "questioning" phase — blocks concurrent answers
+    if (s.phase !== "questioning") {
       this.send(connection, {
         type: "error",
         text: "No active question right now. Wait for the next question or start a new interview.",
@@ -210,176 +242,133 @@ Return ONLY a JSON array of strings, no extra text. Example: ["Q1?","Q2?","Q3?",
       return;
     }
 
+    // Validate answer length
     const answer = rawAnswer.trim().slice(0, MAX_ANSWER_LENGTH);
     if (answer.length === 0) {
       this.send(connection, { type: "error", text: "Answer cannot be empty." });
       return;
     }
 
-    // Store this answer — read current state fresh, write immediately
-    const newAnswers = [...this.state.answers, answer];
-    const nextIndex = this.state.questionIndex + 1;
+    // Transition to "evaluating" immediately to block concurrent submissions
+    this.setState({ ...s, phase: "evaluating" });
 
-    if (nextIndex < this.state.totalQuestions) {
-      // ── More questions to go — advance and send next question ──────────
-      const nextQ = this.state.questions[nextIndex];
+    this.send(connection, { type: "status", text: "⏳ Evaluating your answer..." });
 
-      // ── FIX #1: Build new state from this.state (live), not a snapshot ──
+    const currentQ = s.questions[s.questionIndex];
+
+    const evalPrompt = `You are a strict but fair technical interviewer at Cloudflare for the role "${s.role}".
+Question asked: "${currentQ}"
+Candidate's answer: "${answer}"
+
+Score the answer from 1 to 10 and give 1-2 sentences of specific, constructive feedback.
+Return ONLY valid JSON in this exact format: {"score": 7, "feedback": "Your feedback here."}`;
+
+    let score = 5;
+    let feedback = "Good effort — keep practicing!";
+
+    try {
+      const raw = await runAIWithRetry(this.env.AI, evalPrompt);
+      console.log(`[Interview] Raw eval response Q${s.questionIndex + 1}:`, raw.slice(0, 300));
+      const cleaned = extractJSON(raw);
+      const parsed = JSON.parse(cleaned);
+      const rawScore = Number(parsed.score);
+      score = Number.isFinite(rawScore)
+        ? Math.min(10, Math.max(1, Math.round(rawScore)))
+        : 5;
+      if (typeof parsed.feedback === "string" && parsed.feedback.length > 0) {
+        feedback = parsed.feedback;
+      }
+    } catch (err) {
+      console.error(`[Interview] Evaluation failed for Q${s.questionIndex + 1}:`, err);
+      // Keep defaults — user still gets a score
+    }
+
+    console.log(`[Interview] Q${s.questionIndex + 1} scored ${score}/10`);
+
+    const pair: QAPair = { question: currentQ, answer, score, feedback };
+    const newPairs = [...s.pairs, pair];
+    const nextIndex = s.questionIndex + 1;
+
+    this.send(connection, {
+      type: "feedback",
+      score,
+      text: `**Score: ${score}/10** — ${feedback}`,
+    });
+
+    if (nextIndex < s.totalQuestions) {
+      const nextQ = s.questions[nextIndex];
       this.setState({
-        ...this.state,
+        ...s,
+        phase: "questioning", // back to questioning for next Q
         questionIndex: nextIndex,
-        answers: newAnswers,
+        pairs: newPairs,
         currentQuestion: nextQ,
-        // phase stays "questioning" — no "evaluating" needed per-answer
       });
 
-      // ── FIX #4: No setTimeout — send next question immediately ──────────
-      // The 600ms "breathing room" was a UX concern, not a backend concern.
-      // The client can pace rendering if needed.
-      this.send(connection, {
-        type: "question",
-        text: `**Question ${nextIndex + 1} of ${this.state.totalQuestions}:** ${escapeHtml(nextQ)}`,
-        questionIndex: nextIndex + 1,
-        total: this.state.totalQuestions,
-      });
+      // Small delay so the user can read feedback before the next question
+      setTimeout(() => {
+        this.send(connection, {
+          type: "question",
+          text: `**Question ${nextIndex + 1} of ${s.totalQuestions}:** ${nextQ}`,
+          questionIndex: nextIndex + 1,
+          total: s.totalQuestions,
+        });
+      }, 600);
     } else {
-      // ── Last answer collected — transition to batch evaluation ──────────
-      // ── FIX #1: Read this.state fresh for the write ─────────────────────
       this.setState({
-        ...this.state,
-        phase: "evaluating",
-        answers: newAnswers,
+        ...s,
+        phase: "complete",
+        pairs: newPairs,
         currentQuestion: "",
       });
-
-      console.log(`[Interview] All ${this.state.totalQuestions} answers collected, starting batch evaluation`);
-      await this.batchEvaluateAndSummarize(connection);
+      await this.sendSummary(connection, newPairs, s.role);
     }
   }
 
-  // ─── Batch evaluate + summarize (replaces 5 per-answer AI calls + 1 summary = 6 → 2 calls) ──
+  // ─── Final summary ─────────────────────────────────────────────────────────
 
-  private async batchEvaluateAndSummarize(connection: any) {
+  private async sendSummary(connection: any, pairs: QAPair[], role: string) {
     this.send(connection, {
       type: "status",
-      text: "📝 Evaluating all your answers...",
+      text: "📊 Generating your full interview summary...",
     });
 
-    const { questions, answers, role } = this.state;
+    const totalScore = pairs.reduce((sum, p) => sum + p.score, 0);
+    const avg = (totalScore / pairs.length).toFixed(1);
 
-    // ── Build the Q&A block for the batch evaluation prompt ───────────────
-    const qaPairs = questions.map((q, i) =>
-      `<pair index="${i + 1}">
-<question>${q}</question>
-<candidate_answer>${answers[i]}</candidate_answer>
-</pair>`
-    ).join("\n");
-
-    // ── AI CALL 2 of 3: Batch evaluation ─────────────────────────────────
-    // ── FIX #3: System/user role separation + XML delimiters ──────────────
-    const evalSystem = `You are a strict but fair technical interviewer at Cloudflare evaluating a candidate for the "${role}" role.
-You will receive ${TOTAL_QUESTIONS} question-answer pairs wrapped in XML tags.
-Score each answer from 1 to 10 and give 1-2 sentences of specific, constructive feedback.
-Return ONLY a JSON array in this exact format, no extra text:
-[{"score": 7, "feedback": "Your feedback here."}, {"score": 5, "feedback": "..."}, ...]
-The array must have exactly ${TOTAL_QUESTIONS} objects, one per question in order.`;
-
-    const evalUser = `Evaluate these interview responses:
-${qaPairs}`;
-
-    let scoredPairs: QAPair[] = [];
-
-    try {
-      const raw = await runAIWithRetry(this.env.AI, [
-        { role: "system", content: evalSystem },
-        { role: "user", content: evalUser },
-      ]);
-      const cleaned = stripFences(raw);
-      const parsed = JSON.parse(cleaned);
-
-      if (!Array.isArray(parsed) || parsed.length < TOTAL_QUESTIONS) {
-        throw new Error(`Expected ${TOTAL_QUESTIONS} evaluations, got ${parsed.length}`);
-      }
-
-      scoredPairs = questions.map((q, i) => {
-        const entry = parsed[i];
-        const rawScore = Number(entry?.score);
-        const score = Number.isFinite(rawScore)
-          ? Math.min(10, Math.max(1, Math.round(rawScore)))
-          : 5;
-        const feedback =
-          typeof entry?.feedback === "string" && entry.feedback.length > 0
-            ? entry.feedback
-            : "Good effort — keep practicing!";
-        return { question: q, answer: answers[i], score, feedback };
-      });
-    } catch (err) {
-      console.error("[Interview] Batch evaluation failed, using default scores:", err);
-      scoredPairs = questions.map((q, i) => ({
-        question: q,
-        answer: answers[i],
-        score: 5,
-        feedback: "Good effort — keep practicing!",
-      }));
-    }
-
-    const scores = scoredPairs.map((p) => p.score);
-    console.log(`[Interview] Batch scores: [${scores.join(", ")}]`);
-
-    // ── AI CALL 3 of 3: Personalized summary ─────────────────────────────
-    this.send(connection, {
-      type: "status",
-      text: "📊 Generating your interview summary...",
-    });
-
-    const totalScore = scoredPairs.reduce((sum, p) => sum + p.score, 0);
-    const avg = (totalScore / scoredPairs.length).toFixed(1);
-
-    // ── FIX #5: Escape all LLM-generated text in the recap ───────────────
-    const recapLines = scoredPairs
-      .map((p, i) => `Q${i + 1}: Score ${p.score}/10. ${p.feedback}`)
+    const recapLines = pairs
+      .map((p, i) => `Q${i + 1}: "${p.question}" → Score ${p.score}/10. ${p.feedback}`)
       .join("\n");
 
-    // ── FIX #3: System/user role separation for summary prompt ────────────
-    const summarySystem = `You are a senior engineering mentor at Cloudflare.
-A candidate just completed a mock interview for the "${role}" role.
+    const summaryPrompt = `You are a senior engineering mentor at Cloudflare.
+A candidate just completed a mock interview for the role "${role}".
+Here are their results:
+${recapLines}
+
 Write a 3-4 sentence personalized summary: highlight their strongest area, their weakest area, and one concrete tip to improve.
 Be encouraging but honest.`;
-
-    const summaryUser = `Here are the candidate's results:
-${recapLines}`;
 
     let summaryText = `Interview complete! Average score: ${avg}/10.`;
 
     try {
-      const raw = await runAIWithRetry(this.env.AI, [
-        { role: "system", content: summarySystem },
-        { role: "user", content: summaryUser },
-      ]);
+      const raw = await runAIWithRetry(this.env.AI, summaryPrompt);
       summaryText = raw.trim();
     } catch (err) {
       console.error("[Interview] Summary generation failed:", err);
+      // Keep the default summary text
     }
-
-    // ── FIX #1: Read this.state fresh for the final state write ───────────
-    this.setState({
-      ...this.state,
-      phase: "complete",
-      pairs: scoredPairs,
-    });
 
     console.log(`[Interview] Session complete — avg score: ${avg}/10`);
 
-    // ── FIX #5: Escape ALL LLM-generated text before sending ──────────────
     this.send(connection, {
       type: "summary",
       averageScore: avg,
-      totalQuestions: scoredPairs.length,
-      text: escapeHtml(summaryText),
-      pairs: scoredPairs.map((p) => ({
-        question: escapeHtml(p.question),
+      totalQuestions: pairs.length,
+      text: summaryText,
+      pairs: pairs.map((p) => ({
+        question: p.question,
         score: p.score,
-        feedback: escapeHtml(p.feedback),
+        feedback: p.feedback,
       })),
     });
   }
@@ -388,8 +377,8 @@ ${recapLines}`;
 
   private async resetSession(connection: any) {
     console.log("[Interview] Session reset");
-    // Spread + fresh arrays to avoid shared-reference mutation
-    this.setState({ ...this.initialState, pairs: [], questions: [], answers: [] });
+    // Spread to avoid mutating the shared initialState object
+    this.setState({ ...this.initialState, pairs: [], questions: [] });
     this.send(connection, {
       type: "reset",
       text: "Session cleared. Enter a role to start a new interview.",
